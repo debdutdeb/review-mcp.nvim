@@ -218,15 +218,30 @@ function M.resolve_cursor_target(opts)
     local result = session.result or {}
 
     local side, bufnr, raw_path
-    if cur_win == orig.winid or cur_buf == orig.bufnr then
+    -- Match buffer identity first (modified before original) so inline layout
+    -- (where orig.winid == mod.winid) resolves modified_bufnr to "modified"
+    -- while deleted files showing orig.bufnr still resolve to "original".
+    if mod.bufnr and cur_buf == mod.bufnr then
+      side = "modified"
+      bufnr = mod.bufnr
+      raw_path = mod.path or orig.path
+    elseif orig.bufnr and cur_buf == orig.bufnr then
       side = "original"
-      bufnr = orig.bufnr or cur_buf
+      bufnr = orig.bufnr
       raw_path = orig.path or mod.path
-    elseif cur_win == mod.winid or cur_buf == mod.bufnr then
+    elseif result.bufnr and cur_buf == result.bufnr then
+      side = "modified"
+      bufnr = result.bufnr
+      raw_path = result.path or mod.path or orig.path
+    elseif mod.winid and cur_win == mod.winid then
       side = "modified"
       bufnr = mod.bufnr or cur_buf
       raw_path = mod.path or orig.path
-    elseif cur_win == result.winid or cur_buf == result.bufnr then
+    elseif orig.winid and cur_win == orig.winid then
+      side = "original"
+      bufnr = orig.bufnr or cur_buf
+      raw_path = orig.path or mod.path
+    elseif result.winid and cur_win == result.winid then
       side = "modified"
       bufnr = result.bufnr or cur_buf
       raw_path = result.path or mod.path or orig.path
@@ -302,12 +317,14 @@ function M.render_tab(data)
   local rel = git.rel_path(root, raw_path)
 
   if data.modified_bufnr and vim.api.nvim_buf_is_valid(data.modified_bufnr) then
+    local mod_win = session.modified and session.modified.winid or nil
     treesitter.highlight_buffer(data.modified_bufnr)
-    virtual.render_buffer(data.modified_bufnr, root, rel, "modified")
+    virtual.render_buffer(data.modified_bufnr, root, rel, "modified", { win = mod_win })
   end
 
   if data.original_bufnr and vim.api.nvim_buf_is_valid(data.original_bufnr) then
-    virtual.render_buffer(data.original_bufnr, root, rel, "original")
+    local orig_win = session.original and session.original.winid or nil
+    virtual.render_buffer(data.original_bufnr, root, rel, "original", { win = orig_win })
   end
 end
 
@@ -328,7 +345,7 @@ function M.rerender_file(git_root, rel_file)
     if mod.bufnr and vim.api.nvim_buf_is_valid(mod.bufnr) and mod.path and mod.path ~= "" then
       if git.rel_path(root, mod.path) == target_rel then
         treesitter.highlight_buffer(mod.bufnr)
-        virtual.render_buffer(mod.bufnr, root, target_rel, "modified")
+        virtual.render_buffer(mod.bufnr, root, target_rel, "modified", { win = mod.winid })
         seen[mod.bufnr] = true
         count = count + 1
       end
@@ -336,7 +353,7 @@ function M.rerender_file(git_root, rel_file)
 
     if orig.bufnr and vim.api.nvim_buf_is_valid(orig.bufnr) and orig.path and orig.path ~= "" then
       if git.rel_path(root, orig.path) == target_rel then
-        virtual.render_buffer(orig.bufnr, root, target_rel, "original")
+        virtual.render_buffer(orig.bufnr, root, target_rel, "original", { win = orig.winid })
         seen[orig.bufnr] = true
         count = count + 1
       end
@@ -457,6 +474,66 @@ function M.setup_autocmds(handlers)
         if root then
           virtual.render_buffer(bufnr, root, git.rel_path(root, name), "modified")
         end
+      end
+    end,
+  })
+
+  local function rerender_win(win)
+    if not win or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local tab = vim.api.nvim_win_get_tabpage(win)
+    local session = M.get_session(tab)
+    if session and session.git_root then
+      local root = canonical_root(session.git_root)
+      if root then
+        local mod = session.modified or {}
+        local orig = session.original or {}
+        if win == mod.winid and mod.bufnr and vim.api.nvim_buf_is_valid(mod.bufnr) and mod.path and mod.path ~= "" then
+          virtual.render_buffer(mod.bufnr, root, git.rel_path(root, mod.path), "modified", { win = win })
+          return
+        end
+        if win == orig.winid and orig.bufnr and vim.api.nvim_buf_is_valid(orig.bufnr) and orig.path and orig.path ~= "" then
+          virtual.render_buffer(orig.bufnr, root, git.rel_path(root, orig.path), "original", { win = win })
+          return
+        end
+      end
+    end
+
+    local bufnr = vim.api.nvim_win_get_buf(win)
+    if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "" then
+      return
+    end
+    local name = vim.api.nvim_buf_get_name(bufnr)
+    if name == "" then
+      return
+    end
+    local root = git.get_root(name)
+    if root then
+      virtual.render_buffer(bufnr, root, git.rel_path(root, name), "modified", { win = win })
+    end
+  end
+
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      local wins = vim.v.event and vim.v.event.windows or {}
+      for _, win in ipairs(wins) do
+        rerender_win(win)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("OptionSet", {
+    group = group,
+    pattern = "wrap",
+    callback = function()
+      if vim.v.option_type == "global" then
+        for _, win in ipairs(vim.api.nvim_list_wins()) do
+          rerender_win(win)
+        end
+      else
+        rerender_win(vim.api.nvim_get_current_win())
       end
     end,
   })

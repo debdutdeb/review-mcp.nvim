@@ -11,18 +11,54 @@ Inline code review comments for Neovim built on top of [`esmuellert/codediff.nvi
   -- REVIEW: Why are we mutating state here?
   -- AGENT(model=claude-sonnet-4,effort=high): Mutating in place avoids an allocation.
   ```
+- **Wrap-aware comments**: Automatically wraps both inline comments and `virt_lines` comments when Neovim's `wrap` option is enabled (honoring global `wrap` inside CodeDiff panes where `codediff.nvim` resets window-local `wrap = false` for scrollbind).
 - **Automatic `virt_lines` fallback**: Falls back to Neovim `virt_lines` extmarks persisted under `stdpath("data")/review-mcp/<repo-hash>.json` when commenting on a removed file (`side = "original"`) or when no Treesitter grammar is available.
 - **`HEAD`-only review invariant**: Reviews always target `HEAD` (working tree vs. `HEAD` in `:CodeDiff`). To review an older commit, check out that commit before starting review. History mode and non-`HEAD` commit comparisons are rejected cleanly.
-- **Wait-and-wake MCP integration**: An existing agent session blocks on `await_review`. Running `:ReviewStart [prompt]` in Neovim immediately delivers your prompt, changed files, and all review threads over a local Unix domain socket.
+- **Wait-and-wake MCP integration + Slash Commands**: Exposes MCP Prompts (`start` and `review`) so an existing agent session can park on `await_review` with a short slash command instead of pasting a long prompt.
 
 ## Requirements
 
-- Neovim `>= 0.10`
+- Neovim `>= 0.10` (`>= 0.12` for `vim.pack`)
 - [`esmuellert/codediff.nvim`](https://github.com/esmuellert/codediff.nvim)
 - `git`
 - Go `>= 1.22` (only needed to build the static `review-mcp` binary; zero third-party Go or Lua dependencies)
 
-## Installation (`lazy.nvim`)
+## Installation
+
+### `vim.pack` (Neovim 0.12+)
+
+Register the `PackChanged` hook **before** `vim.pack.add()` so `bin/review-mcp` builds automatically on install and update:
+
+```lua
+vim.api.nvim_create_autocmd("PackChanged", {
+  callback = function(ev)
+    local name, kind = ev.data.spec.name, ev.data.kind
+    if name == "review-mcp.nvim" and (kind == "install" or kind == "update") then
+      if not ev.data.active then
+        vim.cmd.packadd("review-mcp.nvim")
+      end
+      require("review_mcp").install()
+    end
+  end,
+})
+
+vim.pack.add({
+  "https://github.com/esmuellert/codediff.nvim",
+  "https://github.com/debdutdeb/review-mcp.nvim",
+})
+
+require("review_mcp").setup({
+  -- All options are optional; see defaults below.
+})
+```
+
+With `vim.pack`, the binary is built at:
+
+```text
+~/.local/share/nvim/site/pack/core/opt/review-mcp.nvim/bin/review-mcp
+```
+
+### `lazy.nvim`
 
 ```lua
 {
@@ -35,6 +71,8 @@ Inline code review comments for Neovim built on top of [`esmuellert/codediff.nvi
     auto_start_ipc = true,
     auto_save = true,
     context_radius = 5,
+    wrap = nil,       -- nil = follow Neovim 'wrap' (global 'wrap' in CodeDiff), true/false to force
+    wrap_width = nil, -- nil = textwidth / window text width, or integer max display columns
     keymaps = {
       comment = "<leader>rc",
       reply = "<leader>rr",
@@ -48,11 +86,15 @@ Inline code review comments for Neovim built on top of [`esmuellert/codediff.nvi
 }
 ```
 
+With `lazy.nvim`, the binary is built at:
+
+```text
+~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp
+```
+
 ### Standalone `review-mcp` Binary
 
-`:ReviewInstall` builds the static binary into `<plugin_dir>/bin/review-mcp` (for `lazy.nvim`, typically `~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp`).
-
-If you prefer installing it onto your `$PATH` or building it manually:
+If you prefer installing the binary onto your `$PATH` or building it manually:
 
 ```sh
 # Install to $GOPATH/bin (or $GOBIN)
@@ -72,6 +114,43 @@ Both the Neovim plugin and `review-mcp` automatically derive the same repository
 
 Because of this automatic pairing, any Neovim instance and any existing agent session running inside the same git repository discover each other with zero per-repo configuration.
 
+### `agy` (Antigravity CLI)
+
+```sh
+# vim.pack (Neovim 0.12+)
+agy mcp add review-mcp -- ~/.local/share/nvim/site/pack/core/opt/review-mcp.nvim/bin/review-mcp
+
+# lazy.nvim
+agy mcp add review-mcp -- ~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp
+```
+
+### Claude Code
+
+```sh
+# vim.pack (Neovim 0.12+)
+claude mcp add review-mcp -- ~/.local/share/nvim/site/pack/core/opt/review-mcp.nvim/bin/review-mcp
+
+# lazy.nvim
+claude mcp add review-mcp -- ~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp
+```
+
+### Codex CLI
+
+```sh
+# vim.pack (Neovim 0.12+)
+codex mcp add review-mcp -- ~/.local/share/nvim/site/pack/core/opt/review-mcp.nvim/bin/review-mcp
+
+# lazy.nvim
+codex mcp add review-mcp -- ~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp
+```
+
+Or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.review-mcp]
+command = "/home/you/.local/share/nvim/site/pack/core/opt/review-mcp.nvim/bin/review-mcp" # or .../lazy/review-mcp.nvim/bin/review-mcp
+```
+
 ### Generic MCP JSON (`mcpServers`)
 
 `--repo` defaults to `.` (the agent's working directory), so it can be omitted when the agent launches inside the target repository or passed explicitly when it does not:
@@ -80,43 +159,13 @@ Because of this automatic pairing, any Neovim instance and any existing agent se
 {
   "mcpServers": {
     "review-mcp": {
-      "command": "/home/you/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp"
+      "command": "/home/you/.local/share/nvim/site/pack/core/opt/review-mcp.nvim/bin/review-mcp"
     }
   }
 }
 ```
 
-Targeting a specific repository explicitly:
-
-```json
-{
-  "mcpServers": {
-    "review-mcp": {
-      "command": "/home/you/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp",
-      "args": ["--repo", "/path/to/your/repo"]
-    }
-  }
-}
-```
-
-### Claude Code
-
-```sh
-claude mcp add review-mcp -- ~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp
-```
-
-### Codex CLI
-
-```sh
-codex mcp add review-mcp -- ~/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp
-```
-
-Or in `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.review-mcp]
-command = "/home/you/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp"
-```
+Use `/home/you/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp` if installed with `lazy.nvim`, or pass `"args": ["--repo", "/path/to/your/repo"]` when the agent starts outside the repository.
 
 ### CLI Flags & Environment Variables
 
@@ -127,10 +176,11 @@ command = "/home/you/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp"
 
 ## Using Against an Existing Session
 
-1. **Park the existing session on `await_review`.**  
-   In your running agent session, paste a prompt like:
+1. **Park the existing session using the MCP prompt slash command.**  
+   `review-mcp` exposes MCP Prompts (`prompts/list` / `prompts/get`) so you do not have to paste a long prompt every time. Depending on your client, invoke `start` as a slash command (for example `/review-mcp:start` or `/mcp__review-mcp__start`):
 
-   > Call `review-mcp`'s `await_review` tool (if your tool calls have a timeout, pass `timeout_seconds: 120` and immediately re-call `await_review` whenever it returns `{"status":"timeout"}`). When it returns `{"status":"triggered"}`, follow the returned `prompt` and address the returned `comments` (`REVIEW:` threads). Use `reply_comment` or `add_comment` with your `model` and `effort` if known so replies appear inline as `AGENT(model=...,effort=...):`. When finished, call `await_review` again to wait for the next round.
+   - Optional arguments: `timeout_seconds` (default `120`), `model`, `effort`, `once` (`"true"` to stop after one trigger instead of looping back to `await_review`).
+   - For clients that do not expose MCP Prompts as slash commands, send a short instruction like: *"Call `review-mcp`'s `await_review` (re-arming on timeout) and handle each `:ReviewStart` trigger using `reply_comment`/`add_comment`."*
 
    Startup order does not matter:
    - If Neovim isn't open yet, `await_review` retries connecting every 200ms until the socket appears.
@@ -152,6 +202,13 @@ command = "/home/you/.local/share/nvim/lazy/review-mcp.nvim/bin/review-mcp"
 
 4. **Iterate live and clean up before committing.**  
    Any `AGENT(model=...,effort=...):` replies and file edits refresh automatically inside `codediff.nvim`. Follow up with `<leader>rr` / `:ReviewReply [text]` and run `:ReviewStart` again for another round. When finished, strip review blocks with `<leader>rx` (`:ReviewResolve`), `:ReviewClean` (current file), or `:ReviewClean!` (all changed/tracked files in the review).
+
+## MCP Prompts (Slash Commands)
+
+| Prompt | Arguments | Description |
+| --- | --- | --- |
+| `start` | `timeout_seconds?`, `model?`, `effort?`, `once?` | Parks the agent on `await_review` so `:ReviewStart` wakes it (re-arms on timeout and loops unless `once="true"`). |
+| `review` | `instruction?`, `model?`, `effort?` | Immediately inspects existing `REVIEW:` comments via `get_review_context` and `list_comments` without waiting for `:ReviewStart`. |
 
 ## MCP Tools
 
@@ -186,6 +243,7 @@ Commands work inside `:CodeDiff` tabs and regular git working-tree buffers. Defa
 - User notes: `REVIEW: <text>`
 - Agent notes: `AGENT(model=<model_slug>,effort=<effort_level>): <text>` (falls back to `AGENT(model=...):`, `AGENT(effort=...):`, or `AGENT:` when metadata is omitted).
 - Multi-line bodies keep every line as a valid comment using two leading spaces after the comment prefix.
+- When `wrap` is enabled (or `opts.wrap = true`), both inline and `virt_lines` comments wrap on word boundaries to `opts.wrap_width`, `textwidth`, or the window text width.
 
 ## Troubleshooting
 

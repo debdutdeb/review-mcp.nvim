@@ -243,12 +243,23 @@ function M.apply_mutation(git_root, action, params)
 
   local bufnr = nil
   local inline_available = false
-  if side ~= "original" and git.file_exists(root, rel) then
+  local fallback_reason = nil
+  if side == "original" then
+    fallback_reason = "original_pane"
+  elseif not git.file_exists(root, rel) then
+    fallback_reason = "file_removed"
+  else
     bufnr = ensure_loaded_buffer(abs)
     local row_0idx = math.max(0, line - 1)
-    if treesitter.has_treesitter(bufnr, row_0idx, 0) then
+    if not treesitter.has_treesitter(bufnr, row_0idx, 0) then
+      fallback_reason = "no_treesitter"
+    else
       local cs = treesitter.get_commentstring(bufnr, row_0idx, 0)
-      inline_available = (cs ~= nil)
+      if cs ~= nil then
+        inline_available = true
+      else
+        fallback_reason = "no_commentstring"
+      end
     end
   end
 
@@ -265,6 +276,7 @@ function M.apply_mutation(git_root, action, params)
         start_line = res.start_line,
         end_line = res.end_line,
         lang = res.lang,
+        save_error = res.save_error,
       }
     end
     local thread = virtual.add_comment(root, rel, side, line, end_line, params.body or "", {
@@ -278,6 +290,7 @@ function M.apply_mutation(git_root, action, params)
       file = rel,
       start_line = thread.start_line,
       end_line = thread.end_line,
+      fallback_reason = fallback_reason,
     }
   end
 
@@ -292,6 +305,7 @@ function M.apply_mutation(git_root, action, params)
           start_line = res.start_line,
           end_line = res.end_line,
           lang = res.lang,
+          save_error = res.save_error,
         }
       end
       local vthread = virtual.reply_comment(root, rel, side, line, params.body or "", {

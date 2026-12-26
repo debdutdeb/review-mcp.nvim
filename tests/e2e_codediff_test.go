@@ -314,9 +314,18 @@ func TestEndToEndWithRealCodeDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantBlock := "  -- REVIEW: Check via real CodeDiff\n  -- AGENT(model=claude-sonnet-4,effort=high): Adding 0 is redundant; consider removing it."
-	if !strings.Contains(string(diskAfterReply), wantBlock) {
-		t.Fatalf("expected reply block:\n%s\n\nin app.lua:\n%s", wantBlock, string(diskAfterReply))
+	diskText := string(diskAfterReply)
+	reviewIdx := strings.Index(diskText, "  -- REVIEW: Check via real CodeDiff")
+	agentIdx := strings.Index(diskText, "  -- AGENT(model=claude-sonnet-4,effort=high):")
+	if reviewIdx == -1 || agentIdx == -1 || agentIdx <= reviewIdx {
+		t.Fatalf("expected REVIEW: followed by AGENT(...) in app.lua, got:\n%s", diskText)
+	}
+	for _, ln := range strings.Split(diskText, "\n") {
+		if strings.Contains(ln, "-- REVIEW:") || strings.Contains(ln, "-- AGENT(") || strings.HasPrefix(ln, "  --   ") {
+			if len(ln) > 80 {
+				t.Fatalf("expected wrapped comment line <= 80 chars, got (%d): %q", len(ln), ln)
+			}
+		}
 	}
 
 	deadline = time.Now().Add(5 * time.Second)
@@ -407,8 +416,14 @@ func TestEndToEndWithRealCodeDiff(t *testing.T) {
 	}
 	var listPayload struct {
 		Comments []struct {
-			File   string `json:"file"`
-			Source string `json:"source"`
+			File    string `json:"file"`
+			Source  string `json:"source"`
+			Entries []struct {
+				Author string `json:"author"`
+				Model  string `json:"model"`
+				Effort string `json:"effort"`
+				Body   string `json:"body"`
+			} `json:"entries"`
 		} `json:"comments"`
 	}
 	if err := json.Unmarshal([]byte(listRes.Content[0].Text), &listPayload); err != nil {
@@ -416,6 +431,18 @@ func TestEndToEndWithRealCodeDiff(t *testing.T) {
 	}
 	if len(listPayload.Comments) != 3 {
 		t.Fatalf("expected 3 comments (1 inline + 2 virtual), got %+v", listPayload.Comments)
+	}
+	foundReply := false
+	for _, c := range listPayload.Comments {
+		if c.File == "app.lua" && len(c.Entries) == 2 {
+			gotBody := strings.ReplaceAll(c.Entries[1].Body, "\n", " ")
+			if gotBody == "Adding 0 is redundant; consider removing it." && c.Entries[1].Model == "claude-sonnet-4" && c.Entries[1].Effort == "high" {
+				foundReply = true
+			}
+		}
+	}
+	if !foundReply {
+		t.Fatalf("expected parsed wrapped reply in list_comments, got %+v", listPayload.Comments)
 	}
 
 	// 9. resolve_comment strips REVIEW:/AGENT( lines from app.lua on disk.
@@ -447,5 +474,59 @@ func TestEndToEndWithRealCodeDiff(t *testing.T) {
 			t.Fatalf("expected non-HEAD session rejection, got %q\nnvim stderr:\n%s", validMsg, nvimStderr.String())
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+
+	// 11. Open a real inline-layout CodeDiff session, add a REVIEW: comment, close CodeDiff, and verify persistence on disk.
+	nvimRemoteSend(t, nvimSock, `<Cmd>lua require("codediff").open({ git_root = "`+filepath.ToSlash(gitDir)+`", layout = "inline" })<CR>`)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		layout := nvimRemoteExpr(t, nvimSock, `luaeval('(function() local s = require("codediff").get_session(); return (s and s.layout) or "" end)()')`)
+		if layout == "inline" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out opening inline CodeDiff layout (got %q)\nnvim stderr:\n%s", layout, nvimStderr.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	nvimRemoteSend(t, nvimSock, `<Cmd>lua require("codediff").select_file("app.lua")<CR>`)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		modPath := nvimRemoteExpr(t, nvimSock, `luaeval('(function() local s = require("codediff").get_session(); return (s and s.modified and s.modified.path) or "" end)()')`)
+		modWinValid := nvimRemoteExpr(t, nvimSock, `luaeval('(function() local s = require("codediff").get_session(); return (s ~= nil and s.modified ~= nil and s.modified.winid ~= nil and vim.api.nvim_win_is_valid(s.modified.winid)) and "yes" or "no" end)()')`)
+		if strings.HasSuffix(modPath, "app.lua") && modWinValid == "yes" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out selecting app.lua in inline layout (modPath=%q, winValid=%q)\nnvim stderr:\n%s", modPath, modWinValid, nvimStderr.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	nvimRemoteSend(t, nvimSock, `<Cmd>lua vim.api.nvim_set_current_win(require("codediff").get_session().modified.winid)<CR>`)
+	nvimRemoteSend(t, nvimSock, `<Cmd>3ReviewComment Inline layout persistence check<CR>`)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		b, _ := os.ReadFile(appLua)
+		s := string(b)
+		if strings.Contains(s, "-- REVIEW: Inline layout persistence") && strings.Contains(s, "check") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("inline layout REVIEW comment did not save to app.lua; got:\n%s\nnvim stderr:\n%s", s, nvimStderr.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	nvimRemoteSend(t, nvimSock, `<Cmd>lua require("codediff.ui.lifecycle").close()<CR>`)
+	time.Sleep(150 * time.Millisecond)
+	afterClose, err := os.ReadFile(appLua)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterCloseText := string(afterClose)
+	if !strings.Contains(afterCloseText, "-- REVIEW: Inline layout persistence") || !strings.Contains(afterCloseText, "check") {
+		t.Fatalf("expected inline layout REVIEW comment to remain on disk after closing CodeDiff, got:\n%s", afterCloseText)
 	}
 }

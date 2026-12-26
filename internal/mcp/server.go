@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -97,6 +98,38 @@ type resolveCommentArgs struct {
 	File string `json:"file"`
 	Line int    `json:"line"`
 	Side string `json:"side,omitempty"`
+}
+
+type promptArgument struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Required    bool   `json:"required"`
+}
+
+type promptDefinition struct {
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	Arguments   []promptArgument `json:"arguments,omitempty"`
+}
+
+type promptMessageContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type promptMessage struct {
+	Role    string               `json:"role"`
+	Content promptMessageContent `json:"content"`
+}
+
+type getPromptParams struct {
+	Name      string            `json:"name"`
+	Arguments map[string]string `json:"arguments"`
+}
+
+type getPromptResult struct {
+	Description string          `json:"description"`
+	Messages    []promptMessage `json:"messages"`
 }
 
 type inFlightRequest struct {
@@ -225,6 +258,10 @@ func (s *Server) handleLine(rootCtx context.Context, line []byte, wg *sync.WaitG
 		_ = s.writeResult(msg.ID, map[string]any{"tools": toolDefinitions()})
 	case "tools/call":
 		s.handleToolsCall(rootCtx, msg, wg)
+	case "prompts/list":
+		_ = s.writeResult(msg.ID, map[string]any{"prompts": promptDefinitions()})
+	case "prompts/get":
+		s.handlePromptsGet(msg)
 	default:
 		_ = s.writeError(msg.ID, codeMethodNotFound, fmt.Sprintf("Method not found: %s", msg.Method))
 	}
@@ -274,7 +311,8 @@ func (s *Server) handleInitialize(msg incomingMessage) {
 	_ = s.writeResult(msg.ID, map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities": map[string]any{
-			"tools": map[string]any{},
+			"tools":   map[string]any{},
+			"prompts": map[string]any{},
 		},
 		"serverInfo": map[string]string{
 			"name":    serverName,
@@ -582,6 +620,149 @@ func toolDefinitions() []toolDefinition {
 				"additionalProperties": false,
 			},
 		},
+	}
+}
+
+func promptDefinitions() []promptDefinition {
+	return []promptDefinition{
+		{
+			Name:        "start",
+			Description: "Park this agent session on await_review so :ReviewStart in Neovim wakes it to inspect and reply to REVIEW: comments.",
+			Arguments: []promptArgument{
+				{
+					Name:        "timeout_seconds",
+					Description: "Optional timeout per await_review call in seconds (re-arms on timeout). Defaults to 120.",
+					Required:    false,
+				},
+				{
+					Name:        "model",
+					Description: "Optional model slug to pass in AGENT(model=...,effort=...) comment prefixes.",
+					Required:    false,
+				},
+				{
+					Name:        "effort",
+					Description: "Optional effort level to pass in AGENT(model=...,effort=...) comment prefixes.",
+					Required:    false,
+				},
+				{
+					Name:        "once",
+					Description: "Set to 'true' to handle a single :ReviewStart trigger instead of looping back to await_review.",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "review",
+			Description: "Immediately inspect existing REVIEW: inline comments in the repository without waiting for :ReviewStart.",
+			Arguments: []promptArgument{
+				{
+					Name:        "instruction",
+					Description: "Optional instruction describing how to handle the comments (e.g. 'reply inline only' or 'apply fixes').",
+					Required:    false,
+				},
+				{
+					Name:        "model",
+					Description: "Optional model slug to pass in AGENT(model=...,effort=...) comment prefixes.",
+					Required:    false,
+				},
+				{
+					Name:        "effort",
+					Description: "Optional effort level to pass in AGENT(model=...,effort=...) comment prefixes.",
+					Required:    false,
+				},
+			},
+		},
+	}
+}
+
+func (s *Server) handlePromptsGet(msg incomingMessage) {
+	var params getPromptParams
+	if len(bytes.TrimSpace(msg.Params)) == 0 {
+		_ = s.writeError(msg.ID, codeInvalidParams, "Invalid prompts/get params")
+		return
+	}
+	if err := json.Unmarshal(msg.Params, &params); err != nil || params.Name == "" {
+		_ = s.writeError(msg.ID, codeInvalidParams, "Invalid prompts/get params")
+		return
+	}
+
+	args := params.Arguments
+	if args == nil {
+		args = map[string]string{}
+	}
+
+	metaHint := formatMetaHint(args["model"], args["effort"])
+
+	switch params.Name {
+	case "start":
+		timeout := strings.TrimSpace(args["timeout_seconds"])
+		if timeout == "" {
+			timeout = "120"
+		}
+		once := strings.EqualFold(strings.TrimSpace(args["once"]), "true")
+
+		var b strings.Builder
+		fmt.Fprintf(&b, "Connect to Neovim review-mcp and wait for a review trigger.\n")
+		fmt.Fprintf(&b, "1. Call `await_review` with `{\"timeout_seconds\": %s}`.\n", timeout)
+		b.WriteString("2. If it returns `{\"status\": \"timeout\"}`, immediately call `await_review` again.\n")
+		b.WriteString("3. When it returns `{\"status\": \"triggered\"}`, read the returned `prompt`, `changed_files`, and `comments` (`REVIEW:` threads). Use `get_review_context` or `list_comments` if you need a fresh snapshot.\n")
+		fmt.Fprintf(&b, "4. Address each comment according to the returned `prompt`. Use `reply_comment` to respond inside existing threads, `add_comment` for new inline notes, and `resolve_comment` only when asked to clear a thread.%s\n", metaHint)
+		if once {
+			b.WriteString("5. After responding to this trigger, report a brief summary and stop.")
+		} else {
+			b.WriteString("5. After responding to this trigger, report a brief summary and call `await_review` again to wait for the next round.")
+		}
+
+		_ = s.writeResult(msg.ID, getPromptResult{
+			Description: "Park this agent session on await_review until :ReviewStart is run in Neovim.",
+			Messages: []promptMessage{
+				{
+					Role:    "user",
+					Content: promptMessageContent{Type: "text", Text: b.String()},
+				},
+			},
+		})
+
+	case "review":
+		instruction := strings.TrimSpace(args["instruction"])
+		var b strings.Builder
+		b.WriteString("Inspect the current Neovim review-mcp session without waiting for `:ReviewStart`.\n")
+		b.WriteString("1. Call `get_review_context` and `list_comments` to read the changed files and all open `REVIEW:` / `AGENT:` threads.\n")
+		if instruction != "" {
+			fmt.Fprintf(&b, "2. Follow this instruction: %s\n", instruction)
+		} else {
+			b.WriteString("2. Address each `REVIEW:` comment appropriately based on the thread and surrounding code context.\n")
+		}
+		fmt.Fprintf(&b, "3. Use `reply_comment` to respond inside existing threads, `add_comment` for new inline notes, and `resolve_comment` only when asked to clear a thread.%s\n", metaHint)
+		b.WriteString("4. Finish with a concise summary of what you reviewed or changed.")
+
+		_ = s.writeResult(msg.ID, getPromptResult{
+			Description: "Immediately inspect existing REVIEW: inline comments without waiting for :ReviewStart.",
+			Messages: []promptMessage{
+				{
+					Role:    "user",
+					Content: promptMessageContent{Type: "text", Text: b.String()},
+				},
+			},
+		})
+
+	default:
+		_ = s.writeError(msg.ID, codeInvalidParams, fmt.Sprintf("Unknown prompt: %s", params.Name))
+	}
+}
+
+func formatMetaHint(model, effort string) string {
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	switch {
+	case model != "" && effort != "":
+		return fmt.Sprintf(" Pass `model: %q` and `effort: %q` to `reply_comment`/`add_comment` so replies render as `AGENT(model=%s,effort=%s):`.", model, effort, model, effort)
+	case model != "":
+		return fmt.Sprintf(" Pass `model: %q` (and `effort` if known) to `reply_comment`/`add_comment`.", model)
+	case effort != "":
+		return fmt.Sprintf(" Pass `effort: %q` (and `model` if known) to `reply_comment`/`add_comment`.", effort)
+	default:
+		return " Pass your `model` and `effort` if known so replies render as `AGENT(model=...,effort=...):`."
 	}
 }
 

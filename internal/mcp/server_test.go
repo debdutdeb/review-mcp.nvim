@@ -159,6 +159,9 @@ func TestInitializePingToolsListAndNotifications(t *testing.T) {
 	if _, ok := caps["tools"]; !ok {
 		t.Fatalf("expected tools capability, got %+v", caps)
 	}
+	if _, ok := caps["prompts"]; !ok {
+		t.Fatalf("expected prompts capability, got %+v", caps)
+	}
 
 	// Unsupported protocol version falls back to 2024-11-05.
 	h.send(`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}`)
@@ -402,5 +405,70 @@ func TestLargeInputLineOver64KB(t *testing.T) {
 	}
 	if gotBodyLen != len(bigBody) {
 		t.Fatalf("got body len %d, want %d", gotBodyLen, len(bigBody))
+	}
+}
+
+func TestPromptsListAndGet(t *testing.T) {
+	h := newTestHarness(t, &mockBackend{})
+
+	// prompts/list returns start and review with argument metadata.
+	h.send(`{"jsonrpc":"2.0","id":10,"method":"prompts/list"}`)
+	listResp := h.readMsg()
+	prompts := listResp["result"].(map[string]any)["prompts"].([]any)
+	if len(prompts) != 2 {
+		t.Fatalf("expected 2 prompts, got %d: %+v", len(prompts), prompts)
+	}
+
+	p0 := prompts[0].(map[string]any)
+	if p0["name"] != "start" {
+		t.Fatalf("expected first prompt 'start', got %v", p0["name"])
+	}
+	p0Args := p0["arguments"].([]any)
+	if len(p0Args) != 4 {
+		t.Fatalf("expected 4 args on start prompt, got %d", len(p0Args))
+	}
+
+	p1 := prompts[1].(map[string]any)
+	if p1["name"] != "review" {
+		t.Fatalf("expected second prompt 'review', got %v", p1["name"])
+	}
+	p1Args := p1["arguments"].([]any)
+	if len(p1Args) != 3 {
+		t.Fatalf("expected 3 args on review prompt, got %d", len(p1Args))
+	}
+
+	// prompts/get start with defaults (loops back to await_review).
+	h.send(`{"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":"start"}}`)
+	startDef := h.readMsg()["result"].(map[string]any)
+	msg0 := startDef["messages"].([]any)[0].(map[string]any)
+	text0 := msg0["content"].(map[string]any)["text"].(string)
+	if msg0["role"] != "user" || !strings.Contains(text0, `"timeout_seconds": 120`) || !strings.Contains(text0, "call `await_review` again") {
+		t.Fatalf("unexpected default start prompt text: %q", text0)
+	}
+
+	// prompts/get start with custom args and once=true.
+	h.send(`{"jsonrpc":"2.0","id":12,"method":"prompts/get","params":{"name":"start","arguments":{"timeout_seconds":"45","model":"claude-sonnet-4","effort":"high","once":"true"}}}`)
+	startCustom := h.readMsg()["result"].(map[string]any)
+	text1 := startCustom["messages"].([]any)[0].(map[string]any)["content"].(map[string]any)["text"].(string)
+	if !strings.Contains(text1, `"timeout_seconds": 45`) ||
+		!strings.Contains(text1, `AGENT(model=claude-sonnet-4,effort=high):`) ||
+		!strings.Contains(text1, "and stop.") ||
+		strings.Contains(text1, "call `await_review` again to wait") {
+		t.Fatalf("unexpected custom start prompt text: %q", text1)
+	}
+
+	// prompts/get review with instruction, model, effort.
+	h.send(`{"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"review","arguments":{"instruction":"reply inline only","model":"gemini-2.5-pro","effort":"medium"}}}`)
+	revResp := h.readMsg()["result"].(map[string]any)
+	revText := revResp["messages"].([]any)[0].(map[string]any)["content"].(map[string]any)["text"].(string)
+	if !strings.Contains(revText, "reply inline only") || !strings.Contains(revText, `AGENT(model=gemini-2.5-pro,effort=medium):`) {
+		t.Fatalf("unexpected review prompt text: %q", revText)
+	}
+
+	// Unknown prompt returns -32602.
+	h.send(`{"jsonrpc":"2.0","id":14,"method":"prompts/get","params":{"name":"nonexistent"}}`)
+	errResp := h.readMsg()["error"].(map[string]any)
+	if int(errResp["code"].(float64)) != -32602 {
+		t.Fatalf("expected -32602 for unknown prompt, got %+v", errResp)
 	}
 }

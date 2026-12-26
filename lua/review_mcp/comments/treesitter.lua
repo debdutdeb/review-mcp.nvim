@@ -1,3 +1,5 @@
+local wrap = require("review_mcp.comments.wrap")
+
 local M = {}
 
 local NS = vim.api.nvim_create_namespace("review_mcp_inline")
@@ -303,14 +305,38 @@ end
 ---@param cs_right string
 ---@param header string
 ---@param body string
+---@param opts? { max_width?: integer }
 ---@return string[]
-function M.format_lines(indent, cs_left, cs_right, header, body)
+function M.format_lines(indent, cs_left, cs_right, header, body, opts)
   indent = indent or ""
   cs_left = cs_left or ""
   cs_right = cs_right or ""
   header = header or "REVIEW:"
   local text = tostring(body or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
-  local body_lines = vim.split(text, "\n", { plain = true })
+  local raw_lines = vim.split(text, "\n", { plain = true })
+
+  local body_lines = raw_lines
+  local max_width = opts and tonumber(opts.max_width) or nil
+  if max_width and max_width > 0 then
+    local indent_w = vim.fn.strdisplaywidth(indent)
+    local left_w = vim.fn.strdisplaywidth(cs_left)
+    local right_w = vim.fn.strdisplaywidth(cs_right)
+    local header_w = vim.fn.strdisplaywidth(header)
+    local first_w = math.floor(max_width) - indent_w - left_w - header_w - 1 - right_w
+    local cont_w = math.max(10, math.floor(max_width) - indent_w - left_w - 2 - right_w)
+
+    body_lines = {}
+    local wrapped_first = wrap.wrap_line(raw_lines[1] or "", first_w, cont_w)
+    for _, ln in ipairs(wrapped_first) do
+      body_lines[#body_lines + 1] = ln
+    end
+    for i = 2, #raw_lines do
+      local wrapped = wrap.wrap_line(raw_lines[i], cont_w, cont_w)
+      for _, ln in ipairs(wrapped) do
+        body_lines[#body_lines + 1] = ln
+      end
+    end
+  end
 
   local out = {}
   local first = body_lines[1] or ""
@@ -441,6 +467,9 @@ local function parse_lines_internal(lines, file_path, cs_override)
 
   local function close_entry()
     if current_entry then
+      if #current_body > 1 and current_body[1] == "" then
+        table.remove(current_body, 1)
+      end
       current_entry.body = table.concat(current_body, "\n")
       current_thread.entries[#current_thread.entries + 1] = current_entry
       current_thread.end_line = current_entry.end_line
@@ -610,25 +639,50 @@ function M.find_thread_at(threads, line_1idx)
 end
 
 ---@param bufnr integer
+---@return boolean ok
+---@return string|nil err
 local function maybe_save(bufnr)
   if vim.bo[bufnr].buftype ~= "" then
-    return
+    return true, nil
   end
   if vim.api.nvim_buf_get_name(bufnr) == "" then
-    return
+    return true, nil
   end
-  if vim.bo[bufnr].readonly or not vim.bo[bufnr].modifiable or not vim.bo[bufnr].modified then
-    return
+  if not vim.bo[bufnr].modified then
+    return true, nil
   end
-  pcall(vim.api.nvim_buf_call, bufnr, function()
+  if vim.bo[bufnr].readonly then
+    return false, "buffer is readonly"
+  end
+  if not vim.bo[bufnr].modifiable then
+    return false, "buffer is not modifiable"
+  end
+  local ok, err = pcall(vim.api.nvim_buf_call, bufnr, function()
     vim.cmd("silent write")
   end)
+  if not ok then
+    return false, tostring(err)
+  end
+  return true, nil
+end
+
+local function resolve_inline_wrap_width(bufnr, opts)
+  if opts.wrap == false then
+    return nil
+  end
+  if type(opts.wrap_width) == "number" and opts.wrap_width > 0 then
+    return math.floor(opts.wrap_width)
+  end
+  if opts.wrap == true or wrap.is_enabled(bufnr) then
+    return wrap.target_width(bufnr, nil, "inline")
+  end
+  return nil
 end
 
 ---@param bufnr integer
 ---@param line_1idx integer
 ---@param body string
----@param opts? { author?: "user"|"agent", model?: string, effort?: string, save?: boolean }
+---@param opts? { author?: "user"|"agent", model?: string, effort?: string, save?: boolean, wrap?: boolean, wrap_width?: integer }
 ---@return boolean ok
 ---@return table|string result_or_err
 function M.insert_comment(bufnr, line_1idx, body, opts)
@@ -656,11 +710,16 @@ function M.insert_comment(bufnr, line_1idx, body, opts)
   local ref_line = vim.api.nvim_buf_get_lines(bufnr, insert_row, insert_row + 1, false)[1] or ""
   local indent = ref_line:match("^([ \t]*)") or ""
   local header = M.format_header(opts.author or "user", opts.model, opts.effort)
-  local new_lines = M.format_lines(indent, cs_left, cs_right, header, body or "")
+  local max_width = resolve_inline_wrap_width(bufnr, opts)
+  local new_lines = M.format_lines(indent, cs_left, cs_right, header, body or "", max_width and { max_width = max_width } or nil)
 
   vim.api.nvim_buf_set_lines(bufnr, insert_row, insert_row, false, new_lines)
+  local save_error = nil
   if opts.save then
-    maybe_save(bufnr)
+    local saved, save_err = maybe_save(bufnr)
+    if not saved then
+      save_error = save_err
+    end
   end
   M.highlight_buffer(bufnr)
 
@@ -670,13 +729,14 @@ function M.insert_comment(bufnr, line_1idx, body, opts)
     start_line = insert_row + 1,
     end_line = insert_row + #new_lines,
     lang = lang,
+    save_error = save_error,
   }
 end
 
 ---@param bufnr integer
 ---@param line_1idx integer
 ---@param body string
----@param opts? { author?: "user"|"agent", model?: string, effort?: string, save?: boolean }
+---@param opts? { author?: "user"|"agent", model?: string, effort?: string, save?: boolean, wrap?: boolean, wrap_width?: integer }
 ---@return boolean ok
 ---@return table|string result_or_err
 function M.reply_thread(bufnr, line_1idx, body, opts)
@@ -716,11 +776,16 @@ function M.reply_thread(bufnr, line_1idx, body, opts)
   local ref_line = vim.api.nvim_buf_get_lines(bufnr, start_row, start_row + 1, false)[1] or ""
   local indent = ref_line:match("^([ \t]*)") or ""
   local header = M.format_header(opts.author or "user", opts.model, opts.effort)
-  local new_lines = M.format_lines(indent, cs_left, cs_right, header, body or "")
+  local max_width = resolve_inline_wrap_width(bufnr, opts)
+  local new_lines = M.format_lines(indent, cs_left, cs_right, header, body or "", max_width and { max_width = max_width } or nil)
 
   vim.api.nvim_buf_set_lines(bufnr, thread.end_line, thread.end_line, false, new_lines)
+  local save_error = nil
   if opts.save then
-    maybe_save(bufnr)
+    local saved, save_err = maybe_save(bufnr)
+    if not saved then
+      save_error = save_err
+    end
   end
   M.highlight_buffer(bufnr)
 
@@ -730,6 +795,7 @@ function M.reply_thread(bufnr, line_1idx, body, opts)
     start_line = thread.start_line,
     end_line = thread.end_line + #new_lines,
     lang = lang,
+    save_error = save_error,
   }
 end
 
@@ -763,8 +829,12 @@ function M.resolve_thread(bufnr, line_1idx, opts)
   end
 
   vim.api.nvim_buf_set_lines(bufnr, thread.start_line - 1, thread.end_line, false, {})
+  local save_error = nil
   if opts.save then
-    maybe_save(bufnr)
+    local saved, save_err = maybe_save(bufnr)
+    if not saved then
+      save_error = save_err
+    end
   end
   M.highlight_buffer(bufnr)
 
@@ -773,6 +843,7 @@ function M.resolve_thread(bufnr, line_1idx, opts)
     mode = "inline",
     start_line = thread.start_line,
     end_line = thread.end_line,
+    save_error = save_error,
   }
 end
 

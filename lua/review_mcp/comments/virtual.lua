@@ -1,5 +1,6 @@
 local git = require("review_mcp.git")
 local treesitter = require("review_mcp.comments.treesitter")
+local wrap = require("review_mcp.comments.wrap")
 
 local M = {}
 
@@ -269,7 +270,9 @@ end
 ---@param git_root string
 ---@param file string
 ---@param side string|nil
-function M.render_buffer(bufnr, git_root, file, side)
+---@param opts? { win?: integer }
+function M.render_buffer(bufnr, git_root, file, side, opts)
+  opts = opts or {}
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
     return
   end
@@ -279,6 +282,10 @@ function M.render_buffer(bufnr, git_root, file, side)
   if line_count == 0 then
     return
   end
+
+  local do_wrap = wrap.is_enabled(bufnr, opts.win)
+  local max_w = do_wrap and wrap.target_width(bufnr, opts.win, "virtual") or nil
+  local border_w = vim.fn.strdisplaywidth("│ ")
 
   local norm_side = side or "modified"
   local threads = M.list(git_root, file)
@@ -291,7 +298,27 @@ function M.render_buffer(bufnr, git_root, file, side)
         local body_text = tostring(entry.body or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
         local body_lines = vim.split(body_text, "\n", { plain = true })
 
-        local first = body_lines[1] or ""
+        local first_chunks
+        local cont_chunks = {}
+        if do_wrap and max_w then
+          local header_w = vim.fn.strdisplaywidth(header)
+          local first_w = max_w - border_w - header_w - 1
+          local cont_w = math.max(10, max_w - border_w - 2)
+          first_chunks = wrap.wrap_line(body_lines[1] or "", first_w, cont_w)
+          for i = 2, #body_lines do
+            local wrapped = wrap.wrap_line(body_lines[i], cont_w, cont_w)
+            for _, ln in ipairs(wrapped) do
+              cont_chunks[#cont_chunks + 1] = ln
+            end
+          end
+        else
+          first_chunks = { body_lines[1] or "" }
+          for i = 2, #body_lines do
+            cont_chunks[#cont_chunks + 1] = body_lines[i]
+          end
+        end
+
+        local first = first_chunks[1] or ""
         local header_chunks = {
           { "│ ", "ReviewMcpVirtualBorder" },
           { header, hl },
@@ -301,10 +328,17 @@ function M.render_buffer(bufnr, git_root, file, side)
         end
         virt_lines[#virt_lines + 1] = header_chunks
 
-        for i = 2, #body_lines do
+        for i = 2, #first_chunks do
           virt_lines[#virt_lines + 1] = {
             { "│ ", "ReviewMcpVirtualBorder" },
-            { "  " .. body_lines[i], "ReviewMcpBody" },
+            { "  " .. first_chunks[i], "ReviewMcpBody" },
+          }
+        end
+
+        for _, ln in ipairs(cont_chunks) do
+          virt_lines[#virt_lines + 1] = {
+            { "│ ", "ReviewMcpVirtualBorder" },
+            { "  " .. ln, "ReviewMcpBody" },
           }
         end
       end

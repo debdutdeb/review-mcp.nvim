@@ -48,11 +48,24 @@ local function thread_line(thread)
   return tonumber(thread.target_line or thread.start_line or thread.line) or 1
 end
 
+local FALLBACK_REASONS = {
+  original_pane = "original diff pane",
+  file_removed = "removed file",
+  no_treesitter = "no Treesitter parser installed for filetype",
+  no_commentstring = "no commentstring available",
+}
+
 local function apply_and_refresh(target, action, params)
   local ok, res = scanner.apply_mutation(target.git_root, action, params)
   if not ok then
     vim.notify("review-mcp: " .. tostring(res), vim.log.levels.ERROR)
     return false, res
+  end
+  if type(res) == "table" and res.save_error then
+    vim.notify("review-mcp: comment updated in buffer, but failed to save file: " .. tostring(res.save_error), vim.log.levels.WARN)
+  elseif action == "add" and type(res) == "table" and res.mode == "virtual" then
+    local reason = FALLBACK_REASONS[res.fallback_reason] or tostring(res.fallback_reason or "fallback")
+    vim.notify("review-mcp: saved as virtual comment (" .. reason .. "); not written to source file", vim.log.levels.INFO)
   end
   codediff.refresh_repo(target.git_root)
   local file = (type(res) == "table" and res.file) or target.file

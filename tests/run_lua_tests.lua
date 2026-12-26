@@ -223,6 +223,7 @@ test("virtual fallback on non-treesitter filetype and removed file", function()
   })
   assert_true(ok1, "non-ts add failed: " .. tostring(res1))
   assert_eq(res1.mode, "virtual", "non-ts file should use virtual mode")
+  assert_eq(res1.fallback_reason, "no_treesitter", "non-ts fallback_reason")
 
   -- Removed file on original side
   local ok2, res2 = scanner.apply_mutation(repo, "add", {
@@ -236,10 +237,23 @@ test("virtual fallback on non-treesitter filetype and removed file", function()
   })
   assert_true(ok2, "removed file add failed: " .. tostring(res2))
   assert_eq(res2.mode, "virtual", "removed file should use virtual mode")
+  assert_eq(res2.fallback_reason, "original_pane", "original pane fallback_reason")
+
+  -- Removed file on modified side reports file_removed
+  local ok3, res3 = scanner.apply_mutation(repo, "add", {
+    file = "removed.lua",
+    line = 1,
+    side = "modified",
+    author = "user",
+    body = "Removed file modified-side check",
+  })
+  assert_true(ok3, "file_removed add failed: " .. tostring(res3))
+  assert_eq(res3.mode, "virtual", "file_removed should use virtual mode")
+  assert_eq(res3.fallback_reason, "file_removed", "file_removed fallback_reason")
 
   -- Verify persistence via virtual.list
   local vthreads = virtual.list(repo)
-  assert_eq(#vthreads, 2, "expected 2 persisted virtual threads")
+  assert_eq(#vthreads, 3, "expected 3 persisted virtual threads")
 
   -- Verify virt_lines rendering
   local bufnr = vim.api.nvim_create_buf(false, true)
@@ -461,6 +475,158 @@ test("ipc server ping, list_comments, await_review (queued and live), add/reply/
   ipc.stop(repo)
   vim.env.REVIEW_MCP_SOCKET = prev_env
   rm_rf(vim.fn.fnamemodify(sock, ":h"))
+  rm_rf(repo)
+end)
+
+test("inline comment wrapping when wrap is enabled and disabled", function()
+  local bufnr = vim.api.nvim_create_buf(false, true)
+  vim.bo[bufnr].filetype = "lua"
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+    "local M = {}",
+    "  return 1",
+  })
+
+  local long_user = "This is a deliberately long review comment that should wrap cleanly onto multiple lines when wrap is enabled."
+  local long_agent = "Here is a detailed agent explanation covering the rationale and edge cases so that the line wraps cleanly after the header."
+
+  local ok_ins, ins = treesitter.insert_comment(bufnr, 2, long_user, {
+    author = "user",
+    save = false,
+    wrap = true,
+    wrap_width = 50,
+  })
+  assert_true(ok_ins, "wrapped insert_comment failed: " .. tostring(ins))
+  assert_true(ins.end_line > ins.start_line, "long user comment should wrap across multiple lines")
+
+  local ok_rep, rep = treesitter.reply_thread(bufnr, 2, long_agent, {
+    author = "agent",
+    model = "claude-sonnet-4",
+    effort = "high",
+    save = false,
+    wrap = true,
+    wrap_width = 50,
+  })
+  assert_true(ok_rep, "wrapped reply_thread failed: " .. tostring(rep))
+
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  for i = ins.start_line, rep.end_line do
+    local w = vim.fn.strdisplaywidth(lines[i])
+    assert_true(w <= 50, string.format("wrapped line %d width %d > 50: %q", i, w, lines[i]))
+  end
+
+  local threads = treesitter.parse_buffer(bufnr, "wrap_test.lua")
+  assert_eq(#threads, 1, "wrapped thread should parse as 1 thread")
+  assert_eq(#threads[1].entries, 2, "wrapped thread should have 2 entries")
+  assert_eq(threads[1].entries[1].body:gsub("\n", " "), long_user, "user body round-trip")
+  assert_eq(threads[1].entries[2].body:gsub("\n", " "), long_agent, "agent body round-trip without leading newline")
+
+  assert_true(treesitter.resolve_thread(bufnr, rep.end_line + 1, { save = false }), "resolve wrapped thread")
+  assert_eq(#vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), 2, "buffer restored after resolve")
+
+  -- With wrap = false, comment stays on a single line.
+  local ok_nowrap, nw = treesitter.insert_comment(bufnr, 2, long_user, {
+    author = "user",
+    save = false,
+    wrap = false,
+  })
+  assert_true(ok_nowrap, "unwrapped insert_comment failed")
+  assert_eq(nw.start_line, nw.end_line, "wrap = false should keep comment on 1 line")
+
+  vim.api.nvim_buf_delete(bufnr, { force = true })
+end)
+
+test("virtual comment wrapping respects window wrap and width", function()
+  local repo = setup_temp_repo()
+  local long_body = "This virtual review comment is intentionally long so it wraps nicely inside a narrow split window when wrap is enabled."
+  virtual.add_comment(repo, "notes.notts", "modified", 1, 1, long_body, {
+    author = "agent",
+    model = "claude-sonnet-4",
+    effort = "high",
+  })
+
+  local bufnr = vim.api.nvim_create_buf(false, true)
+  vim.bo[bufnr].filetype = "reviewmcptestnotts"
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "line 1", "line 2" })
+  vim.cmd("vsplit")
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, bufnr)
+  vim.api.nvim_win_set_width(win, 42)
+
+  local vns = vim.api.nvim_get_namespaces()["review_mcp_virtual"]
+  local wrap_mod = require("review_mcp.comments.wrap")
+  local text_w = wrap_mod.win_text_width(win)
+
+  -- Enabled wrap -> multiple virt_lines within window text width
+  vim.wo[win].wrap = true
+  virtual.render_buffer(bufnr, repo, "notes.notts", "modified", { win = win })
+  local marks_wrap = vim.api.nvim_buf_get_extmarks(bufnr, vns, 0, -1, { details = true })
+  assert_eq(#marks_wrap, 1, "expected 1 wrapped virtual extmark")
+  local vlines = marks_wrap[1][4].virt_lines
+  assert_true(#vlines > 2, "expected long virtual comment to wrap into >2 lines, got " .. tostring(#vlines))
+  local min_header_w = vim.fn.strdisplaywidth("│ AGENT(model=claude-sonnet-4,effort=high):")
+  for i, row in ipairs(vlines) do
+    local total_w = 0
+    for _, chunk in ipairs(row) do
+      total_w = total_w + vim.fn.strdisplaywidth(chunk[1])
+    end
+    if i == 1 and min_header_w > text_w then
+      assert_eq(total_w, min_header_w, "oversized header line should contain header only without body text")
+    else
+      assert_true(total_w <= text_w, string.format("virt_line %d width %d > text_w %d", i, total_w, text_w))
+    end
+  end
+
+  -- Disabled wrap -> single unwrapped virtual line
+  vim.wo[win].wrap = false
+  virtual.render_buffer(bufnr, repo, "notes.notts", "modified", { win = win })
+  local marks_nowrap = vim.api.nvim_buf_get_extmarks(bufnr, vns, 0, -1, { details = true })
+  assert_eq(#marks_nowrap, 1, "expected 1 unwrapped virtual extmark")
+  assert_eq(#marks_nowrap[1][4].virt_lines, 1, "wrap=false should render 1 virt_line")
+
+  vim.api.nvim_win_close(win, true)
+  vim.api.nvim_buf_delete(bufnr, { force = true })
+  virtual.clear_all(repo)
+  rm_rf(repo)
+end)
+
+test("codediff resolve_cursor_target in inline layout checks buffer identity before shared winid", function()
+  local repo = setup_temp_repo()
+  local win = vim.api.nvim_get_current_win()
+  local orig_buf = vim.api.nvim_create_buf(false, true)
+  local mod_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(orig_buf, 0, -1, false, { "return 1" })
+  vim.api.nvim_buf_set_lines(mod_buf, 0, -1, false, { "return 2" })
+
+  local orig_codediff = package.loaded["codediff"]
+  package.loaded["codediff"] = {
+    get_session = function()
+      return {
+        tabpage = vim.api.nvim_get_current_tabpage(),
+        git_root = repo,
+        layout = "inline",
+        mode = "explorer",
+        original = { bufnr = orig_buf, winid = win, revision = "HEAD", path = "removed.lua" },
+        modified = { bufnr = mod_buf, winid = win, revision = "WORKING", path = "app.lua" },
+      }
+    end,
+  }
+
+  vim.api.nvim_win_set_buf(win, mod_buf)
+  local t_mod, err_mod = codediff.resolve_cursor_target({ line = 1 })
+  assert_true(t_mod ~= nil, "inline modified target failed: " .. tostring(err_mod))
+  assert_eq(t_mod.side, "modified", "inline layout showing mod_buf must resolve to modified")
+  assert_eq(t_mod.file, "app.lua", "inline modified file path")
+
+  vim.api.nvim_win_set_buf(win, orig_buf)
+  local t_orig, err_orig = codediff.resolve_cursor_target({ line = 1 })
+  assert_true(t_orig ~= nil, "inline original target failed: " .. tostring(err_orig))
+  assert_eq(t_orig.side, "original", "inline layout showing orig_buf must resolve to original")
+  assert_eq(t_orig.file, "removed.lua", "inline original file path")
+
+  package.loaded["codediff"] = orig_codediff
+  vim.api.nvim_win_set_buf(win, vim.api.nvim_create_buf(false, true))
+  vim.api.nvim_buf_delete(mod_buf, { force = true })
+  vim.api.nvim_buf_delete(orig_buf, { force = true })
   rm_rf(repo)
 end)
 

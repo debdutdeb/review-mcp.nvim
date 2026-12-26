@@ -314,6 +314,45 @@ func TestEndToEndReviewMCP(t *testing.T) {
 		t.Fatalf("expected 6 MCP tools, got %d", len(toolsList.Tools))
 	}
 
+	promptsResp := client.call("prompts/list", map[string]any{})
+	if promptsResp.Error != nil {
+		t.Fatalf("prompts/list error: %+v", promptsResp.Error)
+	}
+	var promptsList struct {
+		Prompts []struct {
+			Name string `json:"name"`
+		} `json:"prompts"`
+	}
+	if err := json.Unmarshal(promptsResp.Result, &promptsList); err != nil {
+		t.Fatal(err)
+	}
+	if len(promptsList.Prompts) != 2 || promptsList.Prompts[0].Name != "start" || promptsList.Prompts[1].Name != "review" {
+		t.Fatalf("unexpected prompts list: %+v", promptsList.Prompts)
+	}
+
+	promptGetResp := client.call("prompts/get", map[string]any{
+		"name":      "start",
+		"arguments": map[string]string{"timeout_seconds": "60", "model": "claude-sonnet-4", "effort": "high"},
+	})
+	if promptGetResp.Error != nil {
+		t.Fatalf("prompts/get error: %+v", promptGetResp.Error)
+	}
+	var promptGet struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(promptGetResp.Result, &promptGet); err != nil {
+		t.Fatal(err)
+	}
+	if len(promptGet.Messages) != 1 || promptGet.Messages[0].Role != "user" || !strings.Contains(promptGet.Messages[0].Content.Text, "await_review") {
+		t.Fatalf("unexpected prompts/get result: %+v", promptGet)
+	}
+
 	// 2. Insert a REVIEW: comment in Neovim via :ReviewComment.
 	nvimSend := func(keys string) {
 		t.Helper()
@@ -397,9 +436,18 @@ func TestEndToEndReviewMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantBlock := "  -- REVIEW: Check this addition\n  -- AGENT(model=claude-sonnet-4,effort=high): Adding 0 is redundant; consider removing it."
-	if !strings.Contains(string(diskAfterReply), wantBlock) {
-		t.Fatalf("expected reply block:\n%s\n\nin app.lua:\n%s", wantBlock, string(diskAfterReply))
+	diskText := string(diskAfterReply)
+	reviewIdx := strings.Index(diskText, "  -- REVIEW: Check this addition")
+	agentIdx := strings.Index(diskText, "  -- AGENT(model=claude-sonnet-4,effort=high):")
+	if reviewIdx == -1 || agentIdx == -1 || agentIdx <= reviewIdx {
+		t.Fatalf("expected REVIEW: followed by AGENT(...) in app.lua, got:\n%s", diskText)
+	}
+	for _, ln := range strings.Split(diskText, "\n") {
+		if strings.Contains(ln, "-- REVIEW:") || strings.Contains(ln, "-- AGENT(") || strings.HasPrefix(ln, "  --   ") {
+			if len(ln) > 80 {
+				t.Fatalf("expected wrapped comment line <= 80 chars, got (%d): %q", len(ln), ln)
+			}
+		}
 	}
 
 	// 5. add_comment on deleted file (side: "original") -> verify mode == "virtual" and list_comments returns it.
@@ -431,8 +479,14 @@ func TestEndToEndReviewMCP(t *testing.T) {
 	}
 	var listPayload struct {
 		Comments []struct {
-			File   string `json:"file"`
-			Source string `json:"source"`
+			File    string `json:"file"`
+			Source  string `json:"source"`
+			Entries []struct {
+				Author string `json:"author"`
+				Model  string `json:"model"`
+				Effort string `json:"effort"`
+				Body   string `json:"body"`
+			} `json:"entries"`
 		} `json:"comments"`
 	}
 	if err := json.Unmarshal([]byte(listRes.Content[0].Text), &listPayload); err != nil {
@@ -440,6 +494,18 @@ func TestEndToEndReviewMCP(t *testing.T) {
 	}
 	if len(listPayload.Comments) != 2 {
 		t.Fatalf("expected 2 comments (1 inline + 1 virtual), got %+v", listPayload.Comments)
+	}
+	foundReply := false
+	for _, c := range listPayload.Comments {
+		if c.File == "app.lua" && len(c.Entries) == 2 {
+			gotBody := strings.ReplaceAll(c.Entries[1].Body, "\n", " ")
+			if gotBody == "Adding 0 is redundant; consider removing it." && c.Entries[1].Model == "claude-sonnet-4" && c.Entries[1].Effort == "high" {
+				foundReply = true
+			}
+		}
+	}
+	if !foundReply {
+		t.Fatalf("expected parsed wrapped reply in list_comments, got %+v", listPayload.Comments)
 	}
 
 	// 6. resolve_comment on app.lua -> verify comment lines cleanly stripped from disk.
